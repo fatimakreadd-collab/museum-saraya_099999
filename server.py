@@ -184,6 +184,7 @@ MESSAGES = {
         "found_facility": "🛎️ ها هي معلومات <strong>{name}</strong>:",
         "image_recognized": "🖼️ تعرّفت على الصورة! هذه <strong>{name}</strong>:",
         "image_maybe": "🤔 الصورة تشبه <strong>{name}</strong> — هل هذي اللي تقصد؟ لو لا، جرّب صورة أوضح.",
+        "image_suggestions": "🤷 ما تعرّفت على الصورة بدقة. هل هي إحدى هذي القطع؟",
         "image_not_recognized": "المعلومة غير متوفرة الآن، ولا يزال النظام في مرحلة التطوير.",
         "image_error": "تعذّر قراءة الصورة. تأكد من رفع صورة سليمة.",
     },
@@ -199,6 +200,7 @@ MESSAGES = {
         "found_facility": "🛎️ Here is information about <strong>{name}</strong>:",
         "image_recognized": "🖼️ Image recognized! This is <strong>{name}</strong>:",
         "image_maybe": "🤔 This image looks like <strong>{name}</strong> — is this what you meant? If not, try a clearer photo.",
+        "image_suggestions": "🤷 Couldn't identify the image precisely. Is it one of these items?",
         "image_not_recognized": "The information is currently unavailable. The system is still under development.",
         "image_error": "Could not read the image. Please make sure to upload a valid image.",
     },
@@ -344,15 +346,17 @@ HASH_WEIGHTS = {
     'whash': 0.20,   # ممتاز لمقاومة القص والتدوير
 }
 
-# ─── حدود الثقة (نظام ٣ مستويات) ───
+# ─── حدود الثقة (نظام ٤ مستويات) ───
 # المسافة 0..HIGH_CONFIDENCE_MAX            → ثقة عالية ✨ (تطابق مؤكد)
 # HIGH_CONFIDENCE_MAX..MEDIUM_CONFIDENCE_MAX → ثقة متوسطة 🤔 (محتمل، نسأل المستخدم)
-# أكبر من MEDIUM_CONFIDENCE_MAX            → غير معروف ❌
+# MEDIUM_CONFIDENCE_MAX..LOW_CONFIDENCE_MAX  → ثقة منخفضة 🤷 (نعرض أفضل ٣ احتمالات)
+# أكبر من LOW_CONFIDENCE_MAX                → غير معروف ❌
 HIGH_CONFIDENCE_MAX = 30      # تطابق قوي — نعرض النتيجة مباشرة
-MEDIUM_CONFIDENCE_MAX = 95    # تطابق محتمل — نسأل المستخدم لو هذا اللي يقصد
+MEDIUM_CONFIDENCE_MAX = 120   # تطابق محتمل — نسأل المستخدم لو هذا اللي يقصد (رُفع من 95)
+LOW_CONFIDENCE_MAX = 220      # نعرض أفضل ٣ احتمالات بدل ما نرفض رد
 
 # للتوافق مع باقي الكود (مثل /api/info)
-IMAGE_MATCH_THRESHOLD = MEDIUM_CONFIDENCE_MAX
+IMAGE_MATCH_THRESHOLD = LOW_CONFIDENCE_MAX
 
 @app.route("/api/identify-image", methods=["POST"])
 def identify_image():
@@ -456,7 +460,7 @@ def identify_image():
     for item, score, distances in all_scores[:3]:
         print(f"   - {item['name'][:40]:40} | score={score:6.2f} | {distances}")
 
-    # ─── نقرر مستوى الثقة (3 مستويات بدل قبول/رفض) ─── 
+    # ─── نقرر مستوى الثقة (4 مستويات الآن) ─── 
     # حالة ١: لا يوجد أي مرشح
     if best_item is None:
         print(f"   ❌ لا توجد صور في الفهرس!")
@@ -466,9 +470,9 @@ def identify_image():
             "items": [], "confidence": 0.0, "distance": -1, "lang": lang,
         })
 
-    # حالة ٢: الأفضل أبعد من حد الثقة المتوسطة → فشل
-    if best_score > MEDIUM_CONFIDENCE_MAX:
-        print(f"   ❌ المسافة {best_score:.2f} > {MEDIUM_CONFIDENCE_MAX} (الحد الأدنى للتطابق)")
+    # حالة ٢: الأفضل أبعد من LOW_CONFIDENCE_MAX → فشل تام
+    if best_score > LOW_CONFIDENCE_MAX:
+        print(f"   ❌ المسافة {best_score:.2f} > {LOW_CONFIDENCE_MAX} (لا يوجد تطابق منطقي)")
         return jsonify({
             "found": False,
             "text": M["image_not_recognized"],
@@ -476,7 +480,30 @@ def identify_image():
             "distance": round(best_score, 2), "lang": lang,
         })
 
-    # حالات ٣ و٤: تطابق بثقة عالية أو متوسطة
+    # حالة ٣: ثقة منخفضة → نعرض أفضل ٣ احتمالات
+    if best_score > MEDIUM_CONFIDENCE_MAX:
+        print(f"   🤷 ثقة منخفضة ({MEDIUM_CONFIDENCE_MAX} < {best_score:.2f} ≤ {LOW_CONFIDENCE_MAX}) — نعرض أفضل ٣")
+        # نأخذ أفضل ٣ احتمالات
+        top_3_items = [sanitize_item(item, lang=lang) for item, score, _ in all_scores[:3]]
+        # نزيل التكرار (لو نفس العنصر ظهر مرتين)
+        seen_ids = set()
+        unique_top_3 = []
+        for item in top_3_items:
+            if item['id'] not in seen_ids:
+                seen_ids.add(item['id'])
+                unique_top_3.append(item)
+        confidence = max(0.0, 1.0 - (best_score / 256.0))
+        return jsonify({
+            "found": True,
+            "text": M["image_suggestions"],
+            "items": unique_top_3,
+            "confidence": round(confidence, 3),
+            "confidence_level": "low",
+            "distance": round(best_score, 2),
+            "lang": lang,
+        })
+
+    # حالات ٤ و٥: تطابق بثقة عالية أو متوسطة
     clean_top = sanitize_item(best_item, lang=lang)
     confidence = max(0.0, 1.0 - (best_score / 256.0))
 
@@ -496,7 +523,7 @@ def identify_image():
         "text": text,
         "items": [clean_top],
         "confidence": round(confidence, 3),
-        "confidence_level": confidence_level,  # "high" أو "medium" — مفيد للواجهة
+        "confidence_level": confidence_level,  # "high"، "medium"، أو "low"
         "distance": round(best_score, 2),
         "lang": lang,
     })
